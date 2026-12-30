@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 - 2026-12-30
 
 - **MCP endpoint** (`./milvus.sh mcp`): read tools (generated config, backups, health, version, background
   job status) over Streamable HTTP with an API key; `backup_milvus` only with `MILBAKMAN_MCP_WRITES=true`.
