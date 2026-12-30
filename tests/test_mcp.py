@@ -10,9 +10,13 @@ import http.server
 import importlib.util
 import json
 import os
+import shutil
+import signal
+import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -287,6 +291,190 @@ class McpCommand(unittest.TestCase):
                          'MILBAKMAN_MCP_PORT': '18797'})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('shorter than 32', r.stderr)
+
+
+JOB_NAME = 'backup_milvus'
+JOB_ARGS = {'cadence': 'daily'}
+JOB_READ_TOOL = 'get_version'
+
+
+# ---------------------------------------------------------------------------
+#  Hardening tests: socket timeout, bounded output, masking before the cut, concurrency limit,
+#  root refusal, non-loopback warning, and no script left running after SIGTERM or a timeout.
+# ---------------------------------------------------------------------------
+BIG = r'''#!/usr/bin/env python3
+import sys
+sys.stdout.write('x' * 300000 + 'HEAD-OR-TAIL-MARKER-END\n')
+'''
+
+SLOW = r'''#!/usr/bin/env python3
+import os, subprocess, sys, time
+if sys.argv[1:2] == ['_py']:
+    print('media')
+    print('app')
+    sys.exit(0)
+child = subprocess.Popen(['sleep', '60'])
+with open(os.path.join(os.environ['FAKE_DIR'], 'child.pid'), 'w') as fh:
+    fh.write(str(child.pid))
+print('started', flush=True)
+time.sleep(60)
+'''
+
+
+def write_script(d, name, text):
+    path = os.path.join(d, name)
+    with open(path, 'w') as fh:
+        fh.write(text)
+    os.chmod(path, 0o755)
+    return path
+
+
+def alive(pid):
+    try:
+        with open('/proc/%d/stat' % pid) as fh:
+            state = fh.read().rsplit(')', 1)[1].split()[0]
+    except (OSError, IndexError):
+        return False
+    return state != 'Z'
+
+
+def wait_until(fn, seconds=10.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Hardening(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='mcp-hard-')
+        os.environ['FAKE_DIR'] = self.dir
+        self.slow = write_script(self.dir, 'slow.sh', SLOW)
+        self.big = write_script(self.dir, 'big.sh', BIG)
+
+    def server_for(self, script, extra=()):
+        args = M.parse_args(['--name', 'x', '--version', '1', '--script', script, '--config', '/unused',
+                             '--key-env', 'HARD_KEY_TEST', '--port', '1'] + list(extra))
+        return M.Server(args, KEY)
+
+    def job(self, server, arguments):
+        return server.dispatch({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                'params': {'name': JOB_NAME, 'arguments': arguments}})['result']['structuredContent']
+
+    def test_silent_client_is_dropped_after_the_socket_timeout(self):
+        old = M.SOCKET_TIMEOUT
+        M.SOCKET_TIMEOUT = 1
+        try:
+            h = Harness(writes=False)
+        finally:
+            M.SOCKET_TIMEOUT = old
+        try:
+            s = socket.create_connection(('127.0.0.1', h.port), timeout=10)
+            self.assertEqual(s.recv(1), b'')          # closed by the server, not held open
+            s.close()
+        finally:
+            h.close()
+
+    def test_output_is_capped_while_reading_and_keeps_the_right_end(self):
+        ctx = self.server_for(self.big).ctx
+        head = ctx.execute(['x'], 30, keep='head')
+        tail = ctx.execute(['x'], 30, keep='tail')
+        self.assertTrue(head.truncated and tail.truncated)
+        self.assertLessEqual(len(head.text.encode('utf-8')), M.OUTPUT_CAP + 100)
+        self.assertNotIn('HEAD-OR-TAIL-MARKER-END', head.text)
+        self.assertIn('HEAD-OR-TAIL-MARKER-END', tail.text)
+
+    def test_secret_across_the_cut_is_masked_before_the_cut(self):
+        raw = b'x' * (M.OUTPUT_CAP - 10) + b'password=hunter2hunter2' + b'y' * 100
+        text, truncated = M.clean(raw, KEY, 'head')
+        self.assertTrue(truncated)
+        self.assertNotIn('hunter', text)
+        self.assertNotIn('2hunter', text)
+
+    def test_too_many_calls_at_once_get_429(self):
+        h = Harness(writes=False)
+        try:
+            held = [h.server.slots.acquire(blocking=False) for _ in range(M.MAX_CONCURRENT)]
+            self.assertEqual(held, [True] * M.MAX_CONCURRENT)
+            st, hd, body = h.call(JOB_READ_TOOL)
+            self.assertEqual(st, 429)
+            self.assertEqual(hd.get('Retry-After'), '1')
+            for _ in held:
+                h.server.slots.release()
+            self.assertEqual(h.call(JOB_READ_TOOL)[0], 200)
+        finally:
+            h.close()
+
+    def test_root_is_refused_unless_allowed(self):
+        self.assertTrue(M.refuses_root(False, 0))
+        self.assertFalse(M.refuses_root(True, 0))
+        self.assertFalse(M.refuses_root(False, 1000))
+
+    def test_non_loopback_listen_warns_on_stderr(self):
+        port = free_port()
+        env = dict(os.environ, HARD_KEY_TEST=KEY)
+        p = subprocess.Popen(['python3', os.path.join(ROOT, 'mcp_server.py'), '--name', 'x', '--version', '1',
+                              '--script', self.slow, '--config', '/unused', '--key-env', 'HARD_KEY_TEST',
+                              '--listen', '0.0.0.0', '--port', str(port)], stderr=subprocess.PIPE, env=env,
+                             universal_newlines=True)
+        try:
+            line = p.stderr.readline()
+            self.assertIn('WARNING', line)
+            self.assertIn('without TLS', line)
+        finally:
+            p.terminate()
+            p.wait(timeout=10)
+
+    def test_timeout_kills_the_job_and_its_child(self):
+        server = self.server_for(self.slow, ['--writes'])
+        old = M.JOB_TIMEOUT
+        M.JOB_TIMEOUT = 1
+        try:
+            st = self.job(server, JOB_ARGS)
+            self.assertIn(st['state'], ('running', 'timed_out'))
+            self.assertTrue(wait_until(lambda: os.path.exists(os.path.join(self.dir, 'child.pid'))))
+            child = int(open(os.path.join(self.dir, 'child.pid')).read())
+            self.assertTrue(wait_until(lambda: server.jobs.last.state == 'timed_out', 15))
+            self.assertTrue(wait_until(lambda: not alive(child), 5), 'the job child survived its timeout')
+        finally:
+            M.JOB_TIMEOUT = old
+            server.ctx.stop_all()
+
+    def test_sigterm_stops_the_server_and_the_running_job(self):
+        port = free_port()
+        env = dict(os.environ, HARD_KEY_TEST=KEY, FAKE_DIR=self.dir)
+        p = subprocess.Popen(['python3', os.path.join(ROOT, 'mcp_server.py'), '--name', 'x', '--version', '1',
+                              '--script', self.slow, '--config', '/unused', '--key-env', 'HARD_KEY_TEST',
+                              '--writes', '--port', str(port)], stderr=subprocess.PIPE, env=env,
+                             universal_newlines=True)
+        try:
+            self.assertIn('MCP on', p.stderr.readline())
+            body = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                               'params': {'name': JOB_NAME, 'arguments': JOB_ARGS}}).encode('utf-8')
+            req = urllib.request.Request('http://127.0.0.1:%d/mcp' % port, data=body, method='POST',
+                                         headers={'Authorization': 'Bearer ' + KEY,
+                                                  'Content-Type': 'application/json'})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                self.assertEqual(r.status, 200)
+            self.assertTrue(wait_until(lambda: os.path.exists(os.path.join(self.dir, 'child.pid'))))
+            child = int(open(os.path.join(self.dir, 'child.pid')).read())
+            p.send_signal(signal.SIGTERM)
+            p.wait(timeout=15)
+            self.assertTrue(wait_until(lambda: not alive(child), 5), 'the job child survived SIGTERM')
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
 
 
 if __name__ == '__main__':

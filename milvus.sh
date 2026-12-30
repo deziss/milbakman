@@ -912,11 +912,12 @@ cmd_audit() {
 # mcp: HTTP endpoint for AI hosts (read tools; backup only with MILBAKMAN_MCP_WRITES=true)
 # ------------------------------------------------------------------------------
 cmd_mcp() {
-    local listen="" port=""
+    local listen="" port="" allow_root=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --listen) listen="$(optval "$@")"; shift 2 ;;
             --port)   port="$(optval "$@")"; shift 2 ;;
+            --allow-root) allow_root=true; shift ;;
             *) log_error "Unknown option: $1"; usage 1 ;;
         esac
     done
@@ -928,6 +929,7 @@ cmd_mcp() {
     local -a key=(--key-env MILBAKMAN_MCP_TOKEN) extra=()
     if [[ -n "${MILBAKMAN_MCP_TOKEN_FILE:-}" ]]; then key+=(--key-file "${MILBAKMAN_MCP_TOKEN_FILE}"); fi
     if [[ "${MILBAKMAN_MCP_WRITES:-false}" == "true" ]]; then extra+=(--writes); fi
+    if [[ "${allow_root}" == "true" ]]; then extra+=(--allow-root); fi
     exec python3 "${server}" --name milbakman --version "${MILBAKMAN_VERSION}" \
         --script "${PROJECT_ROOT}/milvus.sh" --config "${PROJECT_ROOT}/.env" \
         "${key[@]}" --listen "${listen:-${MILBAKMAN_MCP_LISTEN:-127.0.0.1}}" \
