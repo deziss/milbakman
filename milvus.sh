@@ -10,7 +10,7 @@
 
 set -Eeuo pipefail
 
-MILBAKMAN_VERSION="1.0.0"
+MILBAKMAN_VERSION="1.1.0"
 PROJECT_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
 # Load .env and export it (set -a) so docker compose and child tools see it
