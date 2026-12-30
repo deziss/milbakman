@@ -254,6 +254,55 @@ Uploads interrupted by a hard kill can leave incomplete multipart parts behind. 
 
 Migrating a whole Milvus deployment between object stores doesn't need this tool. Back up from the old storage and restore into a target configured with the new storage (`TARGET_*`), and milvus-backup moves the data.
 
+## MCP (AI hosts over HTTP)
+
+`./milvus.sh mcp` serves the [Model Context Protocol](https://modelcontextprotocol.io) over Streamable
+HTTP (`POST /mcp`, JSON answers, no session), so an agent host can see the backup set-up and start a
+backup. It is off until you set it up. The server is `mcp_server.py` (standard library only), in the
+project directory next to `milvus.sh`; there is no installer for this project, so nothing else needs
+copying.
+
+Settings go in `.env` (the script loads it already), and the key never goes on a command line:
+
+```bash
+MILBAKMAN_MCP_ENABLED=true
+MILBAKMAN_MCP_LISTEN=127.0.0.1      # keep it on localhost
+MILBAKMAN_MCP_PORT=8767
+MILBAKMAN_MCP_TOKEN=<openssl rand -hex 32>   # at least 32 characters
+# MILBAKMAN_MCP_TOKEN_FILE=/etc/milbakman/mcp.key   # or a file holding only the key (0600/0640)
+MILBAKMAN_MCP_WRITES=false           # true also allows backup_milvus
+```
+
+Then `./milvus.sh mcp` (`--listen`, `--port` override the settings). A key shorter than 32 characters
+stops the start.
+
+| Tool | Kind | What it does |
+|---|---|---|
+| `show_config` | read | the generated milvus-backup config for `source` or `target` (secrets masked) |
+| `list_backups` | read | backups kept locally, in object storage, or both (`scope`) |
+| `get_status` | read | whether source and target answer, backup storage, milvus-backup check, containers |
+| `get_version` | read | version of the installed script |
+| `get_job_status` | read | the latest background action: running, succeeded, failed, output end |
+| `backup_milvus` | write | back up for one cadence (`hourly`, `daily`, `weekly`, `monthly`, `manual`), optionally to `s3` or `local`; only with `MILBAKMAN_MCP_WRITES=true` |
+
+Restore, download, upload, prune, deploy, down, seed, and any destination path from the caller are not
+offered. Cadence and storage are fixed choices. There is no tool that verifies a backup: `./milvus.sh
+verify` compares a restored target with its source, and restore is not offered over MCP.
+
+Connect with curl (the key stays in your shell):
+
+```bash
+K=...   # your key
+curl -s http://127.0.0.1:8767/mcp -H "Authorization: Bearer $K" -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+curl -s http://127.0.0.1:8767/mcp -H "Authorization: Bearer $K" -H 'Content-Type: application/json' \
+     -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_status","arguments":{}}}'
+```
+
+Requests from a browser origin other than the server's own get 403, bodies are limited to 1 MiB, and a
+wrong or missing key gets 401. Keep the port on localhost or behind a TLS proxy. Only one backup runs
+at a time; a second is refused until the first has finished.
+
 ## Project layout
 
 ```
