@@ -96,6 +96,8 @@ ${BOLD}Commands:${NC}
                  current Milvus vs. unknown (old Milvus / dropped collections)
                  [source|target] [--json] [--top N] [--collection-ids a,b]
   ${CYAN}seed${NC}           Insert benchmark vectors   [--host H --port P --collection C --count N]
+  ${CYAN}mcp${NC}            Serve read tools (and backup, with MILBAKMAN_MCP_WRITES=true) over HTTP
+                 with an API key   [--listen ADDRESS] [--port N]; see README "MCP"
 
 ${BOLD}Examples:${NC}
   $(basename "$0") backup --cadence daily
@@ -907,6 +909,32 @@ cmd_audit() {
 }
 
 # ------------------------------------------------------------------------------
+# mcp: HTTP endpoint for AI hosts (read tools; backup only with MILBAKMAN_MCP_WRITES=true)
+# ------------------------------------------------------------------------------
+cmd_mcp() {
+    local listen="" port=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --listen) listen="$(optval "$@")"; shift 2 ;;
+            --port)   port="$(optval "$@")"; shift 2 ;;
+            *) log_error "Unknown option: $1"; usage 1 ;;
+        esac
+    done
+    [[ "${MILBAKMAN_MCP_ENABLED:-false}" == "true" ]] \
+        || die "mcp is off: set MILBAKMAN_MCP_ENABLED=true in ${PROJECT_ROOT}/.env (the key goes there too)"
+    local server="${PROJECT_ROOT}/mcp_server.py"
+    [[ -f "${server}" ]] || die "${server} is missing"
+    # the key comes from the environment (.env) or from a file; never from the command line
+    local -a key=(--key-env MILBAKMAN_MCP_TOKEN) extra=()
+    if [[ -n "${MILBAKMAN_MCP_TOKEN_FILE:-}" ]]; then key+=(--key-file "${MILBAKMAN_MCP_TOKEN_FILE}"); fi
+    if [[ "${MILBAKMAN_MCP_WRITES:-false}" == "true" ]]; then extra+=(--writes); fi
+    exec python3 "${server}" --name milbakman --version "${MILBAKMAN_VERSION}" \
+        --script "${PROJECT_ROOT}/milvus.sh" --config "${PROJECT_ROOT}/.env" \
+        "${key[@]}" --listen "${listen:-${MILBAKMAN_MCP_LISTEN:-127.0.0.1}}" \
+        --port "${port:-${MILBAKMAN_MCP_PORT:-8767}}" ${extra[@]+"${extra[@]}"}
+}
+
+# ------------------------------------------------------------------------------
 # Dispatcher
 # ------------------------------------------------------------------------------
 COMMAND="${1:-help}"
@@ -926,6 +954,7 @@ case "${COMMAND}" in
     verify)         cmd_verify "$@" ;;
     audit)          cmd_audit "$@" ;;
     seed)           cmd_seed "$@" ;;
+    mcp)            cmd_mcp "$@" ;;
     version|--version) printf 'milbakman %s\n' "${MILBAKMAN_VERSION}" ;;
     help|-h|--help) usage 0 ;;
     *)              log_error "Unknown command: ${COMMAND}"; usage 1 ;;
