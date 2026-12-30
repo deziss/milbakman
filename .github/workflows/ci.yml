@@ -25,7 +25,10 @@ jobs:
           python-version: "3.12"
 
       - name: Python compile
-        run: python -m py_compile scripts/*.py
+        run: python -m py_compile scripts/*.py mcp_server.py
+
+      - name: MCP server tests (HTTP contract, fixed argument lists, masking, writes off by default)
+        run: python3 tests/test_mcp.py
 
       - name: Generated config renders
         run: |
